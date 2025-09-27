@@ -1,0 +1,350 @@
+import java.io.FileOutputStream;
+import java.sql.*;
+import java.util.*;
+import java.util.stream.Collectors;
+
+import org.apache.poi.ss.usermodel.*;
+import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+
+/**
+ * Compares two SQL ResultSets (expected vs actual) using given key columns,
+ * and writes an Excel report with summary, pass/fail, missing/additional records.
+ */
+public class ResultSetComparator {
+
+    public static void main(String[] args) throws Exception {
+        // Example usage - replace with your JDBC code
+        try (Connection conn = DriverManager.getConnection("jdbc:yourdb://host/db", "user", "pass")) {
+            ResultSet rsExpected = getExpectedResultSet(conn);
+            ResultSet rsActual = getActualResultSet(conn);
+
+            List<Map<String, String>> expected = resultSetToList(rsExpected);
+            List<Map<String, String>> actual = resultSetToList(rsActual);
+
+            // Choose key columns that uniquely identify a row (example: "id" or composite like "colA,colB")
+            List<String> keyColumns = Arrays.asList("id"); // change as needed
+
+            ComparisonReport report = compare(expected, actual, keyColumns);
+            writeExcelReport(report, "comparison-report.xlsx");
+            System.out.println("Report written to comparison-report.xlsx");
+        }
+    }
+
+    // ---------------------------
+    // Replace these with your queries
+    // ---------------------------
+    private static ResultSet getExpectedResultSet(Connection conn) throws SQLException {
+        Statement st = conn.createStatement();
+        // Replace with your query returning expected results
+        return st.executeQuery("SELECT * FROM expected_table");
+    }
+
+    private static ResultSet getActualResultSet(Connection conn) throws SQLException {
+        Statement st = conn.createStatement();
+        // Replace with your query returning actual results
+        return st.executeQuery("SELECT * FROM actual_table");
+    }
+
+    // ---------------------------
+    // Convert ResultSet -> List<Map<colName, String>>
+    // ---------------------------
+    public static List<Map<String, String>> resultSetToList(ResultSet rs) throws SQLException {
+        List<Map<String, String>> rows = new ArrayList<>();
+        ResultSetMetaData md = rs.getMetaData();
+        int cols = md.getColumnCount();
+        while (rs.next()) {
+            Map<String, String> row = new LinkedHashMap<>();
+            for (int i = 1; i <= cols; i++) {
+                String col = md.getColumnLabel(i);
+                Object val = rs.getObject(i);
+                row.put(col, val == null ? null : val.toString());
+            }
+            rows.add(row);
+        }
+        return rows;
+    }
+
+    // ---------------------------
+    // Data classes for report
+    // ---------------------------
+    public static class ColumnDifference {
+        public final List<String> keyValues; // values for key columns (ordered)
+        public final String columnName;
+        public final String expected;
+        public final String actual;
+
+        public ColumnDifference(List<String> keyValues, String columnName, String expected, String actual) {
+            this.keyValues = keyValues;
+            this.columnName = columnName;
+            this.expected = expected;
+            this.actual = actual;
+        }
+    }
+
+    public static class RowComparison {
+        public final List<String> keyValues;
+        public final Map<String, String> columnStatus; // column -> "PASS" or "FAIL"
+
+        public RowComparison(List<String> keyValues, Map<String, String> columnStatus) {
+            this.keyValues = keyValues;
+            this.columnStatus = columnStatus;
+        }
+    }
+
+    public static class ComparisonReport {
+        public final List<Map<String,String>> expectedOnly; // missing in actual
+        public final List<Map<String,String>> actualOnly;   // additional in actual
+        public final List<Map<String,String>> passRows;     // rows with all columns passing
+        public final List<ColumnDifference> columnDifferences; // individual column failures
+        public final List<RowComparison> rowComparisons; // for row-level summary
+        public final Set<String> allColumns; // union of columns
+        public final int expectedCount;
+        public final int actualCount;
+
+        public ComparisonReport(List<Map<String, String>> expectedOnly,
+                                List<Map<String, String>> actualOnly,
+                                List<Map<String, String>> passRows,
+                                List<ColumnDifference> columnDifferences,
+                                List<RowComparison> rowComparisons,
+                                Set<String> allColumns,
+                                int expectedCount,
+                                int actualCount) {
+            this.expectedOnly = expectedOnly;
+            this.actualOnly = actualOnly;
+            this.passRows = passRows;
+            this.columnDifferences = columnDifferences;
+            this.rowComparisons = rowComparisons;
+            this.allColumns = allColumns;
+            this.expectedCount = expectedCount;
+            this.actualCount = actualCount;
+        }
+    }
+
+    // ---------------------------
+    // Core comparison function
+    // ---------------------------
+    public static ComparisonReport compare(List<Map<String, String>> expected,
+                                           List<Map<String, String>> actual,
+                                           List<String> keyColumns) {
+        // Build union of column names
+        Set<String> allCols = new LinkedHashSet<>();
+        expected.forEach(r -> allCols.addAll(r.keySet()));
+        actual.forEach(r -> allCols.addAll(r.keySet()));
+
+        // Build maps keyed by concatenated key values
+        Map<String, Map<String, String>> expectedMap = mapByKey(expected, keyColumns);
+        Map<String, Map<String, String>> actualMap = mapByKey(actual, keyColumns);
+
+        List<Map<String, String>> expectedOnly = new ArrayList<>();
+        List<Map<String, String>> actualOnly = new ArrayList<>();
+        List<Map<String, String>> passRows = new ArrayList<>();
+        List<ColumnDifference> columnDiffs = new ArrayList<>();
+        List<RowComparison> rowComparisons = new ArrayList<>();
+
+        // Keys present in expected
+        for (Map.Entry<String, Map<String, String>> e : expectedMap.entrySet()) {
+            String key = e.getKey();
+            Map<String, String> expectedRow = e.getValue();
+            List<String> keyValues = keyToValues(key); // stored as joined values
+
+            if (!actualMap.containsKey(key)) {
+                expectedOnly.add(expectedRow);
+            } else {
+                Map<String, String> actualRow = actualMap.get(key);
+                Map<String, String> colStatus = new LinkedHashMap<>();
+
+                boolean rowAllPass = true;
+                for (String col : allCols) {
+                    String expVal = expectedRow.get(col);
+                    String actVal = actualRow.get(col);
+
+                    // Normalize: treat null and "" differently? Here nulls compared as nulls.
+                    boolean equal = Objects.equals(expVal, actVal);
+
+                    if (equal) {
+                        colStatus.put(col, "PASS");
+                    } else {
+                        rowAllPass = false;
+                        colStatus.put(col, "FAIL");
+                        columnDiffs.add(new ColumnDifference(keyValues, col, expVal, actVal));
+                    }
+                }
+                rowComparisons.add(new RowComparison(keyValues, colStatus));
+                if (rowAllPass) passRows.add(actualRow);
+            }
+        }
+
+        // Keys present only in actual
+        for (Map.Entry<String, Map<String, String>> a : actualMap.entrySet()) {
+            if (!expectedMap.containsKey(a.getKey())) {
+                actualOnly.add(a.getValue());
+            }
+        }
+
+        return new ComparisonReport(expectedOnly, actualOnly, passRows, columnDiffs, rowComparisons, allCols,
+                expected.size(), actual.size());
+    }
+
+    // Build key -> row map. Key is single string joining key column values with "||"
+    private static Map<String, Map<String, String>> mapByKey(List<Map<String, String>> rows, List<String> keyCols) {
+        Map<String, Map<String, String>> map = new LinkedHashMap<>();
+        for (Map<String, String> row : rows) {
+            String key = buildKey(row, keyCols);
+            map.put(key, row);
+        }
+        return map;
+    }
+
+    private static String buildKey(Map<String, String> row, List<String> keyCols) {
+        return keyCols.stream()
+                .map(k -> row.get(k) == null ? "<NULL>" : row.get(k))
+                .collect(Collectors.joining("||"));
+    }
+
+    private static List<String> keyToValues(String joinedKey) {
+        return Arrays.asList(joinedKey.split("\\|\\|", -1));
+    }
+
+    // ---------------------------
+    // Excel report generation with Apache POI
+    // ---------------------------
+    public static void writeExcelReport(ComparisonReport report, String outputPath) throws Exception {
+        Workbook wb = new XSSFWorkbook();
+
+        CreationHelper createHelper = wb.getCreationHelper();
+
+        // Styles
+        CellStyle headerStyle = wb.createCellStyle();
+        Font headerFont = wb.createFont();
+        headerFont.setBold(true);
+        headerStyle.setFont(headerFont);
+
+        // SUMMARY sheet
+        Sheet summary = wb.createSheet("Summary");
+        int r = 0;
+        Row row = summary.createRow(r++);
+        row.createCell(0).setCellValue("Expected Count");
+        row.createCell(1).setCellValue(report.expectedCount);
+
+        row = summary.createRow(r++);
+        row.createCell(0).setCellValue("Actual Count");
+        row.createCell(1).setCellValue(report.actualCount);
+
+        row = summary.createRow(r++);
+        row.createCell(0).setCellValue("Total Pass Rows");
+        row.createCell(1).setCellValue(report.passRows.size());
+
+        row = summary.createRow(r++);
+        row.createCell(0).setCellValue("Total Column Failures");
+        row.createCell(1).setCellValue(report.columnDifferences.size());
+
+        row = summary.createRow(r++);
+        row.createCell(0).setCellValue("Missing Records (expected but not actual)");
+        row.createCell(1).setCellValue(report.expectedOnly.size());
+
+        row = summary.createRow(r++);
+        row.createCell(0).setCellValue("Additional Records (actual but not expected)");
+        row.createCell(1).setCellValue(report.actualOnly.size());
+
+        // FAIL sheet (detailed column diffs)
+        Sheet failSheet = wb.createSheet("ColumnFailures");
+        int rr = 0;
+        Row h = failSheet.createRow(rr++);
+        int ci = 0;
+        h.createCell(ci++).setCellValue("KeyColumns");
+        h.createCell(ci++).setCellValue("FailingColumn");
+        h.createCell(ci++).setCellValue("ExpectedValue");
+        h.createCell(ci++).setCellValue("ActualValue");
+
+        for (ColumnDifference cd : report.columnDifferences) {
+            Row rrow = failSheet.createRow(rr++);
+            ci = 0;
+            rrow.createCell(ci++).setCellValue(String.join("|", cd.keyValues));
+            rrow.createCell(ci++).setCellValue(cd.columnName);
+            rrow.createCell(ci++).setCellValue(cd.expected == null ? "NULL" : cd.expected);
+            rrow.createCell(ci++).setCellValue(cd.actual == null ? "NULL" : cd.actual);
+        }
+
+        // PASS sheet: write full rows for passRows
+        Sheet passSheet = wb.createSheet("PassRows");
+        writeRowsAsSheet(passSheet, report.passRows, report.allColumns);
+
+        // Missing sheet: rows present in expected but missing in actual
+        Sheet missingSheet = wb.createSheet("MissingRecords");
+        writeRowsAsSheet(missingSheet, report.expectedOnly, report.allColumns);
+
+        // Additional sheet: rows present in actual but not in expected
+        Sheet addSheet = wb.createSheet("AdditionalRecords");
+        writeRowsAsSheet(addSheet, report.actualOnly, report.allColumns);
+
+        // RowComparison sheet: one row per key, columns showing PASS/FAIL
+        Sheet rowComp = wb.createSheet("RowComparison");
+        int rcr = 0;
+        Row rch = rowComp.createRow(rcr++);
+        int cidx = 0;
+        // first add key column headers
+        rch.createCell(cidx++).setCellValue("KeyColumns");
+        for (String col : report.allColumns) {
+            rch.createCell(cidx++).setCellValue(col);
+        }
+
+        for (RowComparison rcmp : report.rowComparisons) {
+            Row rrw = rowComp.createRow(rcr++);
+            cidx = 0;
+            rrw.createCell(cidx++).setCellValue(String.join("|", rcmp.keyValues));
+            for (String col : report.allColumns) {
+                rrw.createCell(cidx++).setCellValue(rcmp.columnStatus.getOrDefault(col, "N/A"));
+            }
+        }
+
+        // Autosize a few sheets' columns (not heavy cost)
+        autosizeSheetColumns(summary, 2);
+        autosizeSheetColumns(failSheet, 4);
+        autosizeSheetColumns(passSheet, report.allColumns.size() + 1);
+        autosizeSheetColumns(missingSheet, report.allColumns.size() + 1);
+        autosizeSheetColumns(addSheet, report.allColumns.size() + 1);
+        autosizeSheetColumns(rowComp, report.allColumns.size() + 1);
+
+        try (FileOutputStream fos = new FileOutputStream(outputPath)) {
+            wb.write(fos);
+        }
+        wb.close();
+    }
+
+    private static void writeRowsAsSheet(Sheet sheet, List<Map<String, String>> rows, Set<String> allColumns) {
+        int r = 0;
+        Row header = sheet.createRow(r++);
+        int c = 0;
+        header.createCell(c++).setCellValue("KeyColumns");
+        for (String col : allColumns) {
+            header.createCell(c++).setCellValue(col);
+        }
+
+        for (Map<String, String> rowMap : rows) {
+            Row rr = sheet.createRow(r++);
+            int ci = 0;
+            // Build key from columns that exist - this sheet won't know key columns; show concatenation of all key-like columns
+            // For clarity, join the values of columns that are part of the map's key set if you want specific key order
+            rr.createCell(ci++).setCellValue(buildRowKeyFromMap(rowMap));
+            for (String col : allColumns) {
+                rr.createCell(ci++).setCellValue(rowMap.getOrDefault(col, ""));
+            }
+        }
+    }
+
+    // helper: create compact row key (not for primary uniqueness but helpful in report)
+    private static String buildRowKeyFromMap(Map<String, String> row) {
+        // choose first few columns for display if you want; here we join all present columns small overhead
+        return row.entrySet().stream()
+                .map(e -> e.getKey() + "=" + (e.getValue() == null ? "NULL" : e.getValue()))
+                .collect(Collectors.joining("|"));
+    }
+
+    private static void autosizeSheetColumns(Sheet sheet, int numCols) {
+        for (int i = 0; i < numCols; i++) {
+            try {
+                sheet.autoSizeColumn(i);
+            } catch (Exception ignored) {}
+        }
+    }
+}
