@@ -1,0 +1,377 @@
+import org.apache.poi.ss.usermodel.*;
+import org.apache.poi.xssf.streaming.SXSSFWorkbook; // streaming workbook (memory friendly)
+import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+
+import java.io.*;
+import java.nio.file.*;
+import java.sql.*;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import java.util.stream.Collectors;
+
+/**
+ * Thread-safe resultset comparator & Excel report writer.
+ * Each invocation creates its own Workbook and writes to its own file (temp -> atomic move).
+ */
+public class ResultSetComparator {
+
+    /**
+     * Compares two result sets and writes a thread-safe Excel file under folder = module.
+     *
+     * @param Keys         key columns separated by '+' (e.g. "id" or "colA+colB")
+     * @param rsExpected   ResultSet for expected
+     * @param rsActual     ResultSet for actual
+     * @param testcasekey  desired file base name (e.g. "test1enr")
+     * @param module       folder name under current working dir (e.g. "ENrollment")
+     * @return 0 on success, non-zero on failure
+     * @throws Exception on errors
+     */
+    public static int resultsetComparator(String Keys, ResultSet rsExpected, ResultSet rsActual,
+                                          String testcasekey, String module) throws Exception {
+
+        // Convert resultsets to in-memory lists (do not share ResultSet across threads)
+        List<Map<String, String>> expected = resultSetToList(rsExpected);
+        List<Map<String, String>> actual = resultSetToList(rsActual);
+
+        String[] keylist = Keys.split("\\+");
+        List<String> keyColumns = Arrays.asList(keylist);
+
+        // create module folder under current working directory: ./module
+        Path moduleDir = Paths.get(System.getProperty("user.dir")).resolve(module);
+        Files.createDirectories(moduleDir); // safe if multiple threads attempt simultaneously
+
+        // build requested final filename
+        String desiredFileName = testcasekey.endsWith(".xlsx") ? testcasekey : testcasekey + ".xlsx";
+        Path finalPath = moduleDir.resolve(desiredFileName);
+
+        // If file exists, append thread id + timestamp to avoid collision
+        if (Files.exists(finalPath)) {
+            String base = desiredFileName;
+            int dot = desiredFileName.lastIndexOf('.');
+            if (dot > 0) base = desiredFileName.substring(0, dot);
+            String ext = dot > 0 ? desiredFileName.substring(dot) : ".xlsx";
+            String ts = DateTimeFormatter.ofPattern("yyyyMMddHHmmssSSS").format(LocalDateTime.now());
+            String newName = String.format("%s-%d-%s%s", base, Thread.currentThread().getId(), ts, ext);
+            finalPath = moduleDir.resolve(newName);
+        }
+
+        // Compare and create report object
+        ComparisonReport report = compare(expected, actual, keyColumns);
+
+        // Write workbook to a temp file then atomically move to final path (thread-safe)
+        // Use streaming workbook (SXSSFWorkbook) if you expect large sheets (low memory)
+        // Here we use SXSSFWorkbook built from XSSFWorkbook for better memory characteristics.
+        // If you prefer XSSFWorkbook (faster small files), replace with new XSSFWorkbook().
+        try {
+            writeExcelReportAtomic(report, finalPath);
+            System.out.println("Report written to " + finalPath.toAbsolutePath());
+            return 0;
+        } catch (Exception ex) {
+            ex.printStackTrace();
+            return 2;
+        }
+    }
+
+    // ---------------------------
+    // Convert ResultSet -> List<Map<colName, String>>
+    // ---------------------------
+    public static List<Map<String, String>> resultSetToList(ResultSet rs) throws SQLException {
+        List<Map<String, String>> rows = new ArrayList<>();
+        ResultSetMetaData md = rs.getMetaData();
+        int cols = md.getColumnCount();
+        while (rs.next()) {
+            Map<String, String> row = new LinkedHashMap<>();
+            for (int i = 1; i <= cols; i++) {
+                String col = md.getColumnLabel(i);
+                Object val = rs.getObject(i);
+                row.put(col, val == null ? null : val.toString());
+            }
+            rows.add(row);
+        }
+        return rows;
+    }
+
+    // ---------------------------
+    // Data classes
+    // ---------------------------
+    public static class ColumnDifference {
+        public final List<String> keyValues;
+        public final String columnName;
+        public final String expected;
+        public final String actual;
+
+        public ColumnDifference(List<String> keyValues, String columnName, String expected, String actual) {
+            this.keyValues = keyValues;
+            this.columnName = columnName;
+            this.expected = expected;
+            this.actual = actual;
+        }
+    }
+
+    public static class RowComparison {
+        public final List<String> keyValues;
+        public final Map<String, String> columnStatus;
+
+        public RowComparison(List<String> keyValues, Map<String, String> columnStatus) {
+            this.keyValues = keyValues;
+            this.columnStatus = columnStatus;
+        }
+    }
+
+    public static class ComparisonReport {
+        public final List<Map<String, String>> expectedOnly;
+        public final List<Map<String, String>> actualOnly;
+        public final List<Map<String, String>> passRows;
+        public final List<ColumnDifference> columnDifferences;
+        public final List<RowComparison> rowComparisons;
+        public final Set<String> allColumns;
+        public final int expectedCount;
+        public final int actualCount;
+
+        public ComparisonReport(List<Map<String, String>> expectedOnly,
+                                List<Map<String, String>> actualOnly,
+                                List<Map<String, String>> passRows,
+                                List<ColumnDifference> columnDifferences,
+                                List<RowComparison> rowComparisons,
+                                Set<String> allColumns,
+                                int expectedCount,
+                                int actualCount) {
+            this.expectedOnly = expectedOnly;
+            this.actualOnly = actualOnly;
+            this.passRows = passRows;
+            this.columnDifferences = columnDifferences;
+            this.rowComparisons = rowComparisons;
+            this.allColumns = allColumns;
+            this.expectedCount = expectedCount;
+            this.actualCount = actualCount;
+        }
+    }
+
+    // ---------------------------
+    // Comparison logic (same as before)
+    // ---------------------------
+    public static ComparisonReport compare(List<Map<String, String>> expected,
+                                           List<Map<String, String>> actual,
+                                           List<String> keyColumns) {
+
+        Set<String> allCols = new LinkedHashSet<>();
+        expected.forEach(r -> allCols.addAll(r.keySet()));
+        actual.forEach(r -> allCols.addAll(r.keySet()));
+
+        Map<String, Map<String, String>> expectedMap = mapByKey(expected, keyColumns);
+        Map<String, Map<String, String>> actualMap = mapByKey(actual, keyColumns);
+
+        List<Map<String, String>> expectedOnly = new ArrayList<>();
+        List<Map<String, String>> actualOnly = new ArrayList<>();
+        List<Map<String, String>> passRows = new ArrayList<>();
+        List<ColumnDifference> columnDiffs = new ArrayList<>();
+        List<RowComparison> rowComparisons = new ArrayList<>();
+
+        for (Map.Entry<String, Map<String, String>> e : expectedMap.entrySet()) {
+            String key = e.getKey();
+            Map<String, String> expectedRow = e.getValue();
+            List<String> keyValues = keyToValues(key);
+
+            if (!actualMap.containsKey(key)) {
+                expectedOnly.add(expectedRow);
+            } else {
+                Map<String, String> actualRow = actualMap.get(key);
+                Map<String, String> colStatus = new LinkedHashMap<>();
+
+                boolean rowAllPass = true;
+                for (String col : allCols) {
+                    String expVal = expectedRow.get(col);
+                    String actVal = actualRow.get(col);
+                    boolean equal = Objects.equals(expVal, actVal);
+
+                    if (equal) {
+                        colStatus.put(col, "PASS");
+                    } else {
+                        rowAllPass = false;
+                        colStatus.put(col, "FAIL");
+                        columnDiffs.add(new ColumnDifference(keyValues, col, expVal, actVal));
+                    }
+                }
+                rowComparisons.add(new RowComparison(keyValues, colStatus));
+                if (rowAllPass) passRows.add(actualRow);
+            }
+        }
+
+        for (Map.Entry<String, Map<String, String>> a : actualMap.entrySet()) {
+            if (!expectedMap.containsKey(a.getKey())) {
+                actualOnly.add(a.getValue());
+            }
+        }
+
+        return new ComparisonReport(expectedOnly, actualOnly, passRows, columnDiffs, rowComparisons, allCols,
+                expected.size(), actual.size());
+    }
+
+    private static Map<String, Map<String, String>> mapByKey(List<Map<String, String>> rows, List<String> keyCols) {
+        Map<String, Map<String, String>> map = new LinkedHashMap<>();
+        for (Map<String, String> row : rows) {
+            String key = buildKey(row, keyCols);
+            map.put(key, row);
+        }
+        return map;
+    }
+
+    private static String buildKey(Map<String, String> row, List<String> keyCols) {
+        return keyCols.stream()
+                .map(k -> row.get(k) == null ? "<NULL>" : row.get(k))
+                .collect(Collectors.joining("||"));
+    }
+
+    private static List<String> keyToValues(String joinedKey) {
+        return Arrays.asList(joinedKey.split("\\|\\|", -1));
+    }
+
+    // ---------------------------
+    // Thread-safe Excel writer (writes to temp file then atomic move)
+    // ---------------------------
+    private static void writeExcelReportAtomic(ComparisonReport report, Path finalPath) throws Exception {
+        // create temp file in same directory
+        Path parent = finalPath.getParent();
+        if (parent == null) parent = Paths.get(".");
+        Files.createDirectories(parent);
+
+        Path tmp = Files.createTempFile(parent, "cmp-", ".tmp");
+
+        // Use SXSSFWorkbook for lower memory footprint. We must create WORKBOOK per invocation.
+        // You can switch to XSSFWorkbook for small files: try (Workbook wb = new XSSFWorkbook()) { ... }
+        try (Workbook wb = new SXSSFWorkbook(100); // keep 100 rows in memory per sheet
+             OutputStream os = Files.newOutputStream(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+
+            CreationHelper createHelper = wb.getCreationHelper();
+
+            // Styles
+            CellStyle headerStyle = wb.createCellStyle();
+            Font headerFont = wb.createFont();
+            headerFont.setBold(true);
+            headerStyle.setFont(headerFont);
+
+            // SUMMARY sheet
+            Sheet summary = wb.createSheet("Summary");
+            int r = 0;
+            Row row = summary.createRow(r++);
+            row.createCell(0).setCellValue("Expected Count");
+            row.createCell(1).setCellValue(report.expectedCount);
+
+            row = summary.createRow(r++);
+            row.createCell(0).setCellValue("Actual Count");
+            row.createCell(1).setCellValue(report.actualCount);
+
+            row = summary.createRow(r++);
+            row.createCell(0).setCellValue("Total Pass Rows");
+            row.createCell(1).setCellValue(report.passRows.size());
+
+            row = summary.createRow(r++);
+            row.createCell(0).setCellValue("Total Column Failures");
+            row.createCell(1).setCellValue(report.columnDifferences.size());
+
+            row = summary.createRow(r++);
+            row.createCell(0).setCellValue("Missing Records (expected but not actual)");
+            row.createCell(1).setCellValue(report.expectedOnly.size());
+
+            row = summary.createRow(r++);
+            row.createCell(0).setCellValue("Additional Records (actual but not expected)");
+            row.createCell(1).setCellValue(report.actualOnly.size());
+
+            // FAIL sheet
+            Sheet failSheet = wb.createSheet("ColumnFailures");
+            int rr = 0;
+            Row h = failSheet.createRow(rr++);
+            int ci = 0;
+            h.createCell(ci++).setCellValue("KeyColumns");
+            h.createCell(ci++).setCellValue("FailingColumn");
+            h.createCell(ci++).setCellValue("ExpectedValue");
+            h.createCell(ci++).setCellValue("ActualValue");
+
+            for (ColumnDifference cd : report.columnDifferences) {
+                Row rrow = failSheet.createRow(rr++);
+                ci = 0;
+                rrow.createCell(ci++).setCellValue(String.join("|", cd.keyValues));
+                rrow.createCell(ci++).setCellValue(cd.columnName);
+                rrow.createCell(ci++).setCellValue(cd.expected == null ? "NULL" : cd.expected);
+                rrow.createCell(ci++).setCellValue(cd.actual == null ? "NULL" : cd.actual);
+            }
+
+            // PASS, Missing, Additional, RowComparison sheets
+            Sheet passSheet = wb.createSheet("PassRows");
+            writeRowsAsSheet(passSheet, report.passRows, report.allColumns);
+
+            Sheet missingSheet = wb.createSheet("MissingRecords");
+            writeRowsAsSheet(missingSheet, report.expectedOnly, report.allColumns);
+
+            Sheet addSheet = wb.createSheet("AdditionalRecords");
+            writeRowsAsSheet(addSheet, report.actualOnly, report.allColumns);
+
+            Sheet rowComp = wb.createSheet("RowComparison");
+            int rcr = 0;
+            Row rch = rowComp.createRow(rcr++);
+            int cidx = 0;
+            rch.createCell(cidx++).setCellValue("KeyColumns");
+            for (String col : report.allColumns) {
+                rch.createCell(cidx++).setCellValue(col);
+            }
+            for (RowComparison rcmp : report.rowComparisons) {
+                Row rrw = rowComp.createRow(rcr++);
+                cidx = 0;
+                rrw.createCell(cidx++).setCellValue(String.join("|", rcmp.keyValues));
+                for (String col : report.allColumns) {
+                    rrw.createCell(cidx++).setCellValue(rcmp.columnStatus.getOrDefault(col, "N/A"));
+                }
+            }
+
+            // Autosize (best-effort)
+            autosizeSheetColumns(summary, 2);
+            autosizeSheetColumns(failSheet, 4);
+            autosizeSheetColumns(passSheet, report.allColumns.size() + 1);
+            autosizeSheetColumns(missingSheet, report.allColumns.size() + 1);
+            autosizeSheetColumns(addSheet, report.allColumns.size() + 1);
+            autosizeSheetColumns(rowComp, report.allColumns.size() + 1);
+
+            // write workbook to temp stream
+            wb.write(os);
+            os.flush();
+        }
+
+        // Atomic move temp -> final
+        Files.move(tmp, finalPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    private static void writeRowsAsSheet(Sheet sheet, List<Map<String, String>> rows, Set<String> allColumns) {
+        int r = 0;
+        Row header = sheet.createRow(r++);
+        int c = 0;
+        header.createCell(c++).setCellValue("KeyColumns");
+        for (String col : allColumns) {
+            header.createCell(c++).setCellValue(col);
+        }
+
+        for (Map<String, String> rowMap : rows) {
+            Row rr = sheet.createRow(r++);
+            int ci = 0;
+            rr.createCell(ci++).setCellValue(buildRowKeyFromMap(rowMap));
+            for (String col : allColumns) {
+                rr.createCell(ci++).setCellValue(rowMap.getOrDefault(col, ""));
+            }
+        }
+    }
+
+    private static String buildRowKeyFromMap(Map<String, String> row) {
+        return row.entrySet().stream()
+                .map(e -> e.getKey() + "=" + (e.getValue() == null ? "NULL" : e.getValue()))
+                .collect(Collectors.joining("|"));
+    }
+
+    private static void autosizeSheetColumns(Sheet sheet, int numCols) {
+        for (int i = 0; i < numCols; i++) {
+            try {
+                sheet.autoSizeColumn(i);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+}
